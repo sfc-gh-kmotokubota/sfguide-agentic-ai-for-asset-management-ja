@@ -1,313 +1,342 @@
-# SAMデモ - データリネージと依存関係
+# SAM Demo - データリネージ
 
-SAMデモ環境のデータフロー、オブジェクト依存関係、インパクト分析。
+本ドキュメントでは、Snowflake Marketplace や生成コンテンツから、キュレートモデル、ドキュメントパイプライン、MLモデルを経て、セマンティックビュー、検索サービス、ツール、エージェントに至るデータの流れを追跡します。内容はビルドコードに基づいており、オブジェクト定義とカラム一覧は [`docs/data_model.md`](data_model.md) を参照してください。
 
-## 概要
+---
 
-このドキュメントはSAMデモのオブジェクト間の依存関係をマッピングし、変更の影響を理解するためのものです。コンポーネントを変更する際に、下流への影響を理解するためにこのガイドを使用してください。
+## 1. データソース
 
-## ビルド順序
+| ソース | 提供内容 | 格納先 |
+|---|---|---|
+| Snowflake Marketplace（`python/config.py` の `REAL_DATA_SOURCES`、`data/reference_data/data_sources.yaml`） | 企業インデックス、株式・ETF価格、SEC財務諸表、セグメント、提出書類テキスト、インサイダー取引・13F提出書類、N-PORTベンチマーク保有、役員報酬、政策金利、為替、経済指標、米国債利回り、排出量、IMF財政データ、決算説明会トランスクリプト | `CURATED.DIM_ISSUER` 補完、`MARKET_DATA.*`、`CURATED.FACT_BENCHMARK_HOLDINGS`、`CURATED.FACT_INSIDER_TRANSACTIONS`、`CURATED.FACT_INSTITUTIONAL_HOLDINGS`、`RAW.COMPANY_EVENT_TRANSCRIPTS_RAW`、`RAW.SEC_FILING_TEXT_RAW` |
+| 設定ファイル（`python/config.py`、`data/reference_data/*.yaml`） | 発行体、ポートフォリオ、ベンチマーク、顧客、マネージャー、ブローカー、ストレスシナリオ、プライベートマーケットエンティティ、ML設定 | ディメンションおよび合成ファクト |
+| 合成データ生成（`python/data/structured.py`、`python/data/recommendations.py`） | 取引、ESG、リスク、オペレーション、アトリビューション入力、プライベートマーケットファクト、アナリスト推奨、プライベートマーケットコーパス | `CURATED.*`、一部 `MARKET_DATA.*` |
+| テンプレートドキュメント（`content_library/`、`python/data/unstructured.py`） | ブローカーリサーチ、社内リサーチ、メモ、ポリシー、プレスリリース、NGOレポート | `RAW.PDF_*_STAGE` 上の PDF |
+| 規制PDF（`data/reference_data/regulation_sources.yaml`） | 公表規制文書 | `RAW.PDF_REGULATORY_STAGE` |
+| Cortex AI 関数 | `AI_PARSE_DOCUMENT`、`AI_FILTER`、`AI_COMPLETE`、`AI_EXTRACT` によるエンリッチメント | RAWテーブル、コーパス、`FACT_DIVIDENDS`、`FACT_ESG_CONTROVERSY`、シグナル、インサイト |
 
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                           SAMデモビルドパイプライン                           │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                              │
-│  1. データベース構造                                                          │
-│     └── main.py                                                              │
-│         └── generate_structured.create_database_structure()                  │
-│             ├── SAM_DEMO.RAW (スキーマ)                                       │
-│             ├── SAM_DEMO.CURATED (スキーマ)                                   │
-│             ├── SAM_DEMO.MARKET_DATA (スキーマ)                               │
-│             └── SAM_DEMO.AI (スキーマ)                                        │
-│                                                                              │
-│  2. 構造化データ (generate_structured.py)                                     │
-│     └── 基盤テーブル (依存関係順)                                              │
-│         ├── DIM_ISSUER (DEMO_COMPANIES設定から)                              │
-│         ├── DIM_SECURITY                                                     │
-│         ├── DIM_PORTFOLIO                                                    │
-│         ├── DIM_BENCHMARK                                                    │
-│         ├── DIM_SUPPLY_CHAIN_RELATIONSHIPS                                   │
-│         ├── FACT_TRANSACTION                                                 │
-│         ├── FACT_POSITION_DAILY_ABOR                                         │
-│         ├── FACT_ESG_SCORES                                                  │
-│         ├── FACT_FACTOR_EXPOSURES                                            │
-│         ├── FACT_BENCHMARK_HOLDINGS                                          │
-│         ├── 実装テーブル (取引コスト、流動性、リスク)                           │
-│         ├── クライアント/エグゼクティブテーブル (DIM_CLIENT、フロー、パフォーマンス) │
-│         └── ミドルオフィステーブル (決済、照合、NAV、キャッシュ)                │
-│                                                                              │
-│  3. 市場データ (generate_market_data.py)                                      │
-│     ├── 参照テーブル (常に構築)                                               │
-│     │   ├── DIM_ANALYST                                                      │
-│     │   ├── DIM_BROKER                                                       │
-│     │   └── (CURATED.DIM_ISSUERを企業マスターとして使用 - DIM_COMPANYなし)    │
-│     ├── 実データ (REAL_DATA_SOURCES有効時はプライマリ)                        │
-│     │   ├── FACT_SEC_FINANCIALS (TAM、顧客数、NRR付き)                       │
-│     │   ├── FACT_STOCK_PRICES                                                │
-│     │   ├── FACT_FINANCIAL_DATA_SEC                                          │
-│     │   └── FACT_SEC_FILING_TEXT                                             │
-│     └── 派生データ (FACT_SEC_FINANCIALSから)                                  │
-│         ├── FACT_ESTIMATE_CONSENSUS (実際のSEC実績を使用)                     │
-│         └── FACT_ESTIMATE_DATA                                               │
-│                                                                              │
-│  4. 非構造化データ (generate_unstructured.py)                                 │
-│     └── ドキュメントタイプ (並列)                                             │
-│         ├── RAW.*_RAWテーブル ──► CURATED.*_CORPUSテーブル                   │
-│         │   ├── BROKER_RESEARCH_CORPUS                                       │
-│         │   ├── PRESS_RELEASES_CORPUS                                        │
-│         │   ├── NGO_REPORTS_CORPUS                                           │
-│         │   ├── ENGAGEMENT_NOTES_CORPUS                                      │
-│         │   ├── POLICY_DOCS_CORPUS                                           │
-│         │   ├── SALES_TEMPLATES_CORPUS                                       │
-│         │   ├── PHILOSOPHY_DOCS_CORPUS                                       │
-│         │   ├── REPORT_TEMPLATES_CORPUS                                      │
-│         │   ├── MACRO_EVENTS_CORPUS                                          │
-│         │   ├── CUSTODIAN_REPORTS_CORPUS                                     │
-│         │   ├── RECONCILIATION_NOTES_CORPUS                                  │
-│         │   ├── SSI_DOCUMENTS_CORPUS                                         │
-│         │   ├── OPS_PROCEDURES_CORPUS                                        │
-│         │   └── STRATEGY_DOCUMENTS_CORPUS                                    │
-│         └── 実トランスクリプト (generate_real_transcripts.py)                 │
-│             └── COMPANY_EVENT_TRANSCRIPTS_CORPUS                             │
-│                                                                              │
-│  5. AIコンポーネント (build_ai.py)                                            │
-│     ├── セマンティックビュー (create_semantic_views.py)                       │
-│     │   ├── SAM_ANALYST_VIEW (ファクターエクスポージャーとベンチマーク含む)    │
-│     │   ├── SAM_FUNDAMENTALS_VIEW                                            │
-│     │   ├── SAM_IMPLEMENTATION_VIEW                                          │
-│     │   ├── SAM_SUPPLY_CHAIN_VIEW                                            │
-│     │   ├── SAM_MIDDLE_OFFICE_VIEW (コーポレートアクション、キャッシュ含む)    │
-│     │   ├── SAM_COMPLIANCE_VIEW                                              │
-│     │   ├── SAM_EXECUTIVE_VIEW                                               │
-│     │   ├── SAM_STOCK_PRICES_VIEW                                            │
-│     │   └── SAM_SEC_FINANCIALS_VIEW                                          │
-│     ├── Cortex Searchサービス (create_cortex_search.py)                       │
-│     │   ├── SAM_BROKER_RESEARCH                                              │
-│     │   ├── SAM_COMPANY_EVENTS                                               │
-│     │   ├── SAM_PRESS_RELEASES                                               │
-│     │   ├── SAM_NGO_REPORTS                                                  │
-│     │   ├── SAM_ENGAGEMENT_NOTES                                             │
-│     │   ├── SAM_POLICY_DOCS                                                  │
-│     │   ├── SAM_SALES_TEMPLATES                                              │
-│     │   ├── SAM_PHILOSOPHY_DOCS                                              │
-│     │   ├── SAM_REPORT_TEMPLATES                                             │
-│     │   ├── SAM_MACRO_EVENTS                                                 │
-│     │   ├── SAM_CUSTODIAN_REPORTS                                            │
-│     │   ├── SAM_RECONCILIATION_NOTES                                         │
-│     │   ├── SAM_SSI_DOCUMENTS                                                │
-│     │   ├── SAM_OPS_PROCEDURES                                               │
-│     │   ├── SAM_STRATEGY_DOCUMENTS                                           │
-│     │   └── SAM_REAL_SEC_FILINGS                                             │
-│     └── エージェント (create_agents.py)                                       │
-│         ├── AM_portfolio_copilot                                             │
-│         ├── AM_research_copilot                                              │
-│         ├── AM_thematic_macro_advisor                                        │
-│         ├── AM_esg_guardian                                                  │
-│         ├── AM_compliance_advisor                                            │
-│         ├── AM_sales_advisor                                                 │
-│         ├── AM_quant_analyst                                                 │
-│         ├── AM_middle_office_copilot                                         │
-│         └── AM_executive_copilot                                             │
-│                                                                              │
-└─────────────────────────────────────────────────────────────────────────────┘
+市場価格がビルドの基準点となります。`MARKET_DATA.FACT_STOCK_PRICES` が最初にロードされ、その最新日付がすべての生成ファクトテーブルの終了日を決定します。
+
+---
+
+## 2. ビルドフロー
+
+```mermaid
+flowchart TD
+    MP[Snowflake Marketplace] --> S1
+    CFG[config and reference YAML] --> S1
+    S1[1 Foundation: DIM_ISSUER, DIM_SECURITY, DIM_PORTFOLIO, DIM_BENCHMARK, ...] --> S2
+    S2[2 Market data: FACT_STOCK_PRICES, SEC financials, macro, FACT_RECOMMENDATION, estimates] --> S3
+    S3[3 Curated: transactions, positions, ESG, risk, operations, private markets, attribution] --> S4
+    S4[4 Pipelines: coverage universe, PDF, transcript and SEC corpora, ESG controversies] --> S5
+    S5[5 NLP: transcript NLP scores, hidden factor exposures] --> S5B
+    S5B[5b ML: feature views, Feature Store, models, scores, PREDICT_BORROWER_PD] --> S6
+    S6[6 AI: semantic views, search services, tools, agents, skills, evaluations] --> S7
+    S7[7 Signals and morning briefings] --> S8
+    S8[8 Earnings insights] --> S9
+    S9[9 Automation: SAM_WEEKLY_BUNDLE, WEEKLY_REFRESH_TASK]
 ```
 
-## 外部データソースマッピング
+`scripts/setup.sql` がアカウントオブジェクトを作成し、`SAM_BUILD_BUNDLE` を実行して `python/workspace_main.py` を駆動します。
 
-### SNOWFLAKE_PUBLIC_DATA_FREE.PUBLIC_DATA_FREEからSAM_DEMOへのマッピング
+---
 
-| ソーステーブル | ターゲットテーブル | 説明 | 結合キー |
-|---------------|-------------------|------|---------|
-| `STOCK_PRICE_TIMESERIES` | `MARKET_DATA.FACT_STOCK_PRICES` | Nasdaqからの日次OHLCV株価 | TICKER |
-| `SEC_METRICS_TIMESERIES` | `MARKET_DATA.FACT_SEC_SEGMENTS` | 地域、事業部門、顧客、法人別収益セグメント | COMPANY_ID → ProviderCompanyID |
-| `SEC_REPORT_TEXT_ATTRIBUTES` | `MARKET_DATA.FACT_SEC_FILING_TEXT` | SEC提出書類全文（MD&A、リスク要因） | CIK |
-| `SEC_CORPORATE_REPORT_ATTRIBUTES` | `MARKET_DATA.FACT_SEC_FINANCIALS` | XBRLタグ付き完全財務諸表 | CIK |
-| `COMPANY_EVENT_TRANSCRIPT_ATTRIBUTES` | `CURATED.COMPANY_EVENT_TRANSCRIPTS_CORPUS` | スピーカー帰属付き実企業イベント議事録 | PRIMARY_TICKER |
+## 3. 構造化データの依存関係
 
-### ソースからターゲットへのカラムマッピング
+### 3.1 コアモデル
 
-#### STOCK_PRICE_TIMESERIESからFACT_STOCK_PRICESへ
-
-| ソースカラム | ターゲットカラム | 変換 |
-|-------------|-----------------|------|
-| `TICKER` | `TICKER` | 直接マッピング |
-| `DATE` | `PRICE_DATE` | リネーム |
-| `VARIABLE='pre-market_open'` | `PRICE_OPEN` | VARIABLEでピボット |
-| `VARIABLE='post-market_close'` | `PRICE_CLOSE` | VARIABLEでピボット |
-| `VARIABLE='all-day_high'` | `PRICE_HIGH` | VARIABLEでピボット |
-| `VARIABLE='all-day_low'` | `PRICE_LOW` | VARIABLEでピボット |
-| `VARIABLE='nasdaq_volume'` | `VOLUME` | VARIABLEでピボット、BIGINTにキャスト |
-| - | `SecurityID` | TICKERを介してDIM_SECURITYから結合 |
-| - | `IssuerID` | TICKERを介してDIM_SECURITYから結合 |
-
-### 適用されるデータフィルタリング
-
-| ソーステーブル | フィルタ条件 | 理由 |
-|---------------|-------------|------|
-| `STOCK_PRICE_TIMESERIES` | `DATE >= DATEADD(year, -2, CURRENT_DATE())` | 過去2年間の価格 |
-| `SEC_METRICS_TIMESERIES` | `FISCAL_YEAR >= YEAR(CURRENT_DATE()) - 5` | 過去5年間の提出書類 |
-| `SEC_METRICS_TIMESERIES` | `CIK IS NOT NULL AND VALUE IS NOT NULL` | 有効なレコードのみ |
-| `SEC_REPORT_TEXT_ATTRIBUTES` | `LENGTH(VALUE) > 100` | 空/短いテキストをフィルタ |
-| `SEC_REPORT_TEXT_ATTRIBUTES` | `PERIOD_END_DATE >= DATEADD(year, -3, CURRENT_DATE())` | 過去3年間の提出書類 |
-
-## 依存関係グラフ
-
-### CURATEDスキーマの依存関係
-
-```
-┌───────────────────────────────────────────────────────────────────┐
-│                    CURATEDスキーマの依存関係                        │
-├───────────────────────────────────────────────────────────────────┤
-│                                                                   │
-│  config.DEMO_COMPANIES (真実の源泉)                                │
-│  │                                                                │
-│  └──► DIM_ISSUER                                                  │
-│       ├── CIK (SECデータにリンク)                                 │
-│       ├── IssuerID (PK)                                          │
-│       │                                                           │
-│       └──► DIM_SECURITY                                          │
-│            ├── IssuerID (DIM_ISSUERへのFK)                       │
-│            ├── SecurityID (PK)                                    │
-│            │                                                      │
-│            ├──► FACT_TRANSACTION                                 │
-│            │    ├── SecurityID (FK)                              │
-│            │    ├── PortfolioID (DIM_PORTFOLIOへのFK)            │
-│            │    │                                                 │
-│            │    └──► FACT_POSITION_DAILY_ABOR                    │
-│            │         ├── FACT_TRANSACTIONから派生                 │
-│            │         └──► V_HOLDINGS_WITH_ESG (ビュー)           │
-│            │                                                      │
-│            ├──► FACT_ESG_SCORES                                  │
-│            │    └── SecurityID (FK)                              │
-│            │                                                      │
-│            ├──► FACT_FACTOR_EXPOSURES                            │
-│            │    └── SecurityID (FK)                              │
-│            │                                                      │
-│            └──► 実装/オペレーションテーブル                        │
-│                 ├── FACT_TRANSACTION_COSTS                       │
-│                 ├── FACT_TRADING_CALENDAR                        │
-│                 ├── FACT_TAX_IMPLICATIONS                        │
-│                 └── ミドルオフィステーブル                         │
-│                                                                   │
-│  DIM_SUPPLY_CHAIN_RELATIONSHIPS                                   │
-│  └── DIM_ISSUERからIssuerIDを使用                                │
-│                                                                   │
-│  DIM_PORTFOLIO (独立)                                             │
-│  └── PortfolioID (PK)                                            │
-│       ├──► FACT_TRANSACTION                                      │
-│       ├──► FACT_POSITION_DAILY_ABOR                              │
-│       ├──► FACT_PORTFOLIO_LIQUIDITY                              │
-│       ├──► FACT_RISK_LIMITS                                      │
-│       └──► DIM_CLIENT_MANDATES                                   │
-│                                                                   │
-└───────────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart LR
+    DIM_ISSUER --> DIM_SECURITY
+    DIM_SECURITY --> FACT_STOCK_PRICES
+    DIM_PORTFOLIO --> FACT_TRANSACTION
+    DIM_SECURITY --> FACT_TRANSACTION
+    FACT_STOCK_PRICES --> FACT_TRANSACTION
+    FACT_TRANSACTION --> FACT_POSITION_DAILY_ABOR
+    FACT_STOCK_PRICES --> FACT_POSITION_DAILY_ABOR
+    FACT_STOCK_PRICES --> V_SECURITY_RETURNS
+    V_SECURITY_RETURNS --> V_SECURITY_RETURNS_LATEST
+    FACT_ESG_SCORES --> V_ESG_LATEST
+    FACT_POSITION_DAILY_ABOR --> V_HOLDINGS_WITH_ESG
+    V_ESG_LATEST --> V_HOLDINGS_WITH_ESG
+    V_SECURITY_RETURNS_LATEST --> V_HOLDINGS_WITH_ESG
+    FACT_POSITION_DAILY_ABOR --> FACT_STRATEGY_PERFORMANCE
+    FACT_BENCHMARK_HOLDINGS --> FACT_BENCHMARK_PERFORMANCE
+    FACT_STRATEGY_PERFORMANCE --> V_PORTFOLIO_BENCHMARK_COMPARISON
+    FACT_BENCHMARK_PERFORMANCE --> V_PORTFOLIO_BENCHMARK_COMPARISON
 ```
 
-## インパクト分析マトリックス
+### 3.2 派生テーブルおよびビュー
 
-### 変更した場合... 必要な対応...
+| オブジェクト | 構築元 |
+|---|---|
+| `FACT_ESG_SCORES` | `DIM_SECURITY`, `DIM_ISSUER` |
+| `FACT_BENCHMARK_HOLDINGS` | `DIM_SECURITY`, マーケットプレイス N-PORT 提出書類 |
+| `FACT_FACTOR_EXPOSURES` | `V_SECURITY_RETURNS`, `FACT_SEC_FINANCIALS`, `FACT_BENCHMARK_RETURNS` |
+| `FACT_TAX_IMPLICATIONS` | `FACT_POSITION_DAILY_ABOR` |
+| `FACT_COMPLIANCE_ALERTS` | `DIM_PORTFOLIO_IPS`, `FACT_POSITION_DAILY_ABOR` |
+| `FACT_CLIENT_FLOWS`, `FACT_FUND_FLOWS` | `DIM_CLIENT`, `DIM_PORTFOLIO`（ファンドフローはクライアントフローを集計） |
+| `FACT_TRADE_SETTLEMENT` | `FACT_TRANSACTION`, `DIM_COUNTERPARTY`, `DIM_CUSTODIAN` |
+| `FACT_RECONCILIATION`, `FACT_NAV_CALCULATION`, `FACT_NAV_COMPONENTS` | `FACT_POSITION_DAILY_ABOR` |
+| `FACT_CORPORATE_ACTIONS`, `FACT_CORPORATE_ACTION_IMPACT` | `DIM_SECURITY`, `FACT_DIVIDENDS`, ポジション |
+| `FACT_CASH_MOVEMENTS`, `FACT_CASH_POSITIONS` | 取引およびフロー（ポジションは入出金を集計） |
+| `FACT_EXPECTED_RETURNS`, `FACT_COVARIANCE_MATRIX` | `V_SECURITY_RETURNS`, `V_SECURITY_LOG_RETURNS` |
+| `V_SECURITY_LOG_RETURNS`, `V_PORTFOLIO_RISK_METRICS` | `FACT_STOCK_PRICES`（リスク指標はポジションを追加） |
+| `FACT_BENCHMARK_RETURNS`, `FACT_VIX_DAILY`, `FACT_SECTOR_RETURNS` | マーケットプレイス ETF 価格 |
+| `FACT_BRINSON_BY_SECTOR` | ポジション, `FACT_BENCHMARK_SECTOR_WEIGHTS`, `FACT_SECTOR_RETURNS` |
+| `FACT_BRINSON_ATTRIBUTION` | `FACT_BRINSON_BY_SECTOR` |
+| `FACT_FACTOR_ATTRIBUTION` | `FACT_FACTOR_EXPOSURES`, ポジション |
+| `FACT_BRINSON_ATTRIBUTION_DETAIL` | ポジション, ベンチマーク保有, `V_SECURITY_RETURNS` |
+| `FACT_CURRENCY_ATTRIBUTION` | ポジション, `FACT_FX_RATES` |
+| `FACT_BRINSON_LINKED` | `FACT_BRINSON_ATTRIBUTION_DETAIL` |
+| `V_MACRO_REGIME` | `FACT_VIX_DAILY`, `FACT_BENCHMARK_RETURNS` |
+| `V_REGIME_TRANSITIONS` | `V_MACRO_REGIME` |
+| `V_FACTOR_ROLLING_ANALYTICS` | `FACT_FACTOR_ATTRIBUTION`, `V_MACRO_REGIME` |
+| `V_ATTRIBUTION_ANOMALIES`, `V_CROSS_PORTFOLIO_ANALYTICS` | `V_FACTOR_ROLLING_ANALYTICS`, Brinson およびファクターアトリビューション |
+| `FACT_HISTORICAL_STRESS_PERIODS` | `FACT_VIX_DAILY`, `FACT_BENCHMARK_RETURNS` |
+| `FACT_RECOMMENDATION` | `FACT_STOCK_PRICES`, `FACT_SEC_FINANCIALS`, `DIM_SECTOR_VALUATION`, `DIM_BROKER_BIAS` |
+| `FACT_ESTIMATE_CONSENSUS`, `FACT_ESTIMATE_DATA` | `FACT_SEC_FINANCIALS`（`FACT_ESTIMATE_DATA` は `FACT_RECOMMENDATION`, `FACT_ANALYST_COVERAGE` を追加） |
+| `FACT_TRANSCRIPT_NLP_SCORES` | `COMPANY_EVENT_TRANSCRIPTS_CORPUS`, `FACT_SEC_SEGMENTS` |
+| `FACT_HIDDEN_FACTOR_EXPOSURES` | `FACT_TRANSCRIPT_NLP_SCORES`, ポジション |
+| `FACT_ESG_CONTROVERSY` | `PDF_EXTERNAL_CORPUS`（NGOレポート） |
+| `DIM_COVERAGE_UNIVERSE` | `DIM_ISSUER`, 保有銘柄 |
 
-| 変更オブジェクト | 直接的な影響 | 再構築/更新が必要 |
-|-----------------|-------------|-------------------|
-| **config.DEMO_COMPANIES** | すべてのデータ生成が変更 | フル再構築推奨 |
-| **DIM_ISSUER** | すべてのFK参照が壊れる | DIM_SECURITY、DIM_SUPPLY_CHAIN、IssuerID付きすべてのMARKET_DATAテーブル、すべてのコーパステーブル、すべてのセマンティックビュー |
-| **DIM_SECURITY** | 保有銘柄、取引が壊れる | FACT_TRANSACTION、FACT_POSITION_DAILY_ABOR、FACT_ESG_SCORES、FACT_FACTOR_EXPOSURES、FACT_STOCK_PRICES、すべてのコーパステーブル |
-| **DIM_PORTFOLIO** | 保有銘柄、取引が壊れる | FACT_TRANSACTION、FACT_POSITION_DAILY_ABOR、クライアント/エグゼクティブテーブル |
-| **FACT_POSITION_DAILY_ABOR** | ポートフォリオ分析が壊れる | V_HOLDINGS_WITH_ESG、SAM_ANALYST_VIEW、portfolio_copilot |
-| **FACT_STOCK_PRICES** | 価格分析が壊れる | SAM_STOCK_PRICES_VIEW、V_SECURITY_RETURNS、stock_pricesツール使用エージェント |
-| **FACT_SEC_FINANCIALS** | 予想生成とファンダメンタルズビューが壊れる | FACT_ESTIMATE_CONSENSUS、SAM_FUNDAMENTALS_VIEW |
-| ***_CORPUSテーブル** | ドキュメント検索が壊れる | 対応するSAM_* Cortex Searchサービス |
-| **SAM_ANALYST_VIEW** | ポートフォリオクエリが壊れる | portfolio_copilot、quant_analyst、thematic_macro_advisor、esg_guardian |
-| **content_libraryテンプレート** | ドキュメント品質が変更 | コーパステーブル再生成、検索サービス再構築 |
+### 3.3 プライベートマーケット
 
-## 再構築手順
-
-### フル再構築
-```bash
-python main.py --connection-name CONNECTION --scenarios all
-```
-正しい依存関係順序ですべてを再構築します。
-
-### 部分再構築
-
-| スコープ | コマンド | 再構築対象 |
-|---------|---------|-----------|
-| 構造化のみ | `--scope structured` | CURATEDディメンション/ファクトテーブル |
-| 非構造化のみ | `--scope unstructured` | RAW/*_RAW、CURATED/*_CORPUS |
-| 市場データのみ | (structuredに含まれる) | MARKET_DATAテーブル |
-| AIのみ | `--scope ai` | セマンティックビュー、検索サービス、エージェント |
-| セマンティックビューのみ | `--scope semantic` | AIセマンティックビュー |
-| 検索サービスのみ | `--scope search` | AI Cortex Searchサービス |
-| エージェントのみ | `--scope agents` | AIエージェント |
-
-## CIKリンケージマップ
-
-CIK（SEC中央インデックスキー）は内部データを実際のSECデータにリンクします：
-
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                              CIKリンケージマップ                              │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                              │
-│  SNOWFLAKE_PUBLIC_DATA_FREE.PUBLIC_DATA_FREE                                 │
-│  (config.REAL_DATA_SOURCES経由)                                              │
-│                                                                              │
-│  COMPANY_INDEX.CIK ─────────────────────────────────────────────┐           │
-│  ├── SEC_METRICS_TIMESERIES.CIK ──────────────────────────────────┤         │
-│  ├── SEC_REPORT_TEXT_ATTRIBUTES.CIK ──────────────────────────────┤         │
-│  ├── SEC_CORPORATE_REPORT_ATTRIBUTES.CIK ─────────────────────────┤         │
-│  └── STOCK_PRICE_TIMESERIES (ティッカー経由、CIKではない) ──────────┤         │
-│                                                                    │         │
-│                                                                    ▼         │
-│  ┌─────────────────────────────────────────────────────────────────────┐    │
-│  │  CURATED.DIM_ISSUER.CIK (単一の真実の源泉)                          │    │
-│  │  │                                                                   │    │
-│  │  ├──► FACT_FINANCIAL_DATA_SEC.CIK (直接結合)                       │    │
-│  │  ├──► FACT_SEC_FILING_TEXT.IssuerID                                │    │
-│  │  ├──► FACT_SEC_FINANCIALS.IssuerID                                 │    │
-│  │  │                                                                   │    │
-│  │  └──► 以下の間の結合を可能に:                                       │    │
-│  │       - 内部保有銘柄 (DIM_SECURITY → DIM_ISSUER)                   │    │
-│  │       - 実際のSEC財務データ (FACT_SEC_FINANCIALS)                  │    │
-│  │       - 実際のSEC提出書類 (FACT_SEC_FILING_TEXT)                   │    │
-│  │       - 実際の株価 (ティッカー経由のFACT_STOCK_PRICES)              │    │
-│  └─────────────────────────────────────────────────────────────────────┘    │
-│                                                                              │
-│  カバレッジ: 79社すべてがCIKリンケージを持つ (100% SECデータカバレッジ)       │
-│                                                                              │
-└─────────────────────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart LR
+    DIM_PE_FUND --> DIM_PORTFOLIO_COMPANY
+    DIM_PORTFOLIO_COMPANY --> FACT_VALUE_CREATION_PLAN
+    DIM_PORTFOLIO_COMPANY --> FACT_BOARD_PACK_METRICS
+    DIM_PORTFOLIO_COMPANY --> FACT_PORTFOLIO_COMPANY_KPI
+    FACT_BOARD_PACK_METRICS --> PE_BOARD_PACKS_CORPUS
+    FACT_PORTFOLIO_COMPANY_KPI --> PE_BOARD_PACKS_CORPUS
+    DIM_DEAL_PIPELINE --> PE_DUE_DILIGENCE_CORPUS
+    DIM_DEAL_PIPELINE --> PE_EXPERT_NETWORK_CORPUS
+    DIM_CREDIT_FUND --> DIM_CREDIT_BORROWER
+    DIM_CREDIT_BORROWER --> DIM_CREDIT_FACILITY
+    DIM_CREDIT_FACILITY --> FACT_CREDIT_COVENANT_TRACKING
+    DIM_CREDIT_BORROWER --> FACT_CREDIT_BORROWER_FINANCIALS
+    FACT_CREDIT_COVENANT_TRACKING --> FACT_CREDIT_BORROWER_FINANCIALS
+    DIM_CREDIT_FACILITY --> CREDIT_AGREEMENTS_CORPUS
+    FACT_CREDIT_BORROWER_FINANCIALS --> COMPLIANCE_CERTS_CORPUS
+    FACT_CREDIT_COVENANT_TRACKING --> COMPLIANCE_CERTS_CORPUS
+    FACT_CREDIT_DEAL_PIPELINE --> IC_MEMOS_CORPUS
 ```
 
-## トラブルシューティング依存関係の問題
+プライベートマーケットのコーパスは `python/data/structured.py` により上記ファクトから直接生成されるため、ドキュメントと数値は常に整合します。
 
-### よくあるエラー
+---
 
-| エラー | 考えられる原因 | 解決策 |
-|-------|--------------|--------|
-| セマンティックビューで"Object does not exist" | 基礎テーブルが作成されていない | `--scope structured`で再構築 |
-| セマンティックビューで"Invalid identifier" | カラム名の不一致 | `DESCRIBE TABLE`で実際のカラム名を確認 |
-| 検索サービスから"No results" | コーパステーブルが空 | `--scope unstructured`で再構築 |
-| "Agent tool not found" | セマンティックビューまたは検索サービスが不足 | `--scope ai`で再構築 |
-| "CIK linkage returns 0 records" | DIM_ISSUERにCIKがない | DEMO_COMPANIES設定を確認 |
+## 4. ドキュメントパイプライン
 
-### 検証クエリ
+`python/data/pipelines.py` の `create_all_pipelines` で作成され、`run_all_pipelines` で初回1回実行されます。実行後、すべてのパイプラインタスクは一時停止（SUSPENDED）状態になります。週次リフレッシュでは、新着データ到着時に子タスクを再開した上で停止中のルートタスクを手動実行して各グラフを駆動するため、以下のスケジュールはルートタスクを手動で再開した場合にのみ適用されます。
 
-```sql
--- CIKカバレッジを確認
-SELECT COUNT(*) as total, COUNT(CIK) as with_cik FROM SAM_DEMO.CURATED.DIM_ISSUER;
-
--- 実データ統合を確認
-SELECT COUNT(*) FROM SAM_DEMO.MARKET_DATA.FACT_STOCK_PRICES;
-SELECT COUNT(*) FROM SAM_DEMO.MARKET_DATA.FACT_FINANCIAL_DATA_SEC;
-SELECT COUNT(*) FROM SAM_DEMO.MARKET_DATA.FACT_SEC_FILING_TEXT;
-
--- セマンティックビューを確認
-SHOW SEMANTIC VIEWS IN SAM_DEMO.AI;
-
--- 検索サービスを確認
-SHOW CORTEX SEARCH SERVICES IN SAM_DEMO.AI;
-
--- エージェントを確認
-SHOW AGENTS IN SAM_DEMO.AI;
+```mermaid
+flowchart LR
+    subgraph PDF[PDF pipelines: INTERNAL, EXTERNAL, REGULATORY]
+        G[unstructured.build_all renders PDFs] --> ST[RAW.PDF_x_STAGE]
+        ST --> SS[RAW.PDF_x_STREAM]
+        SS --> PT[PDF_x_PARSE task: AI_PARSE_DOCUMENT]
+        PT --> RW[RAW.PDF_x_RAW]
+        RW --> CT[PDF_x_CHUNK task: chunk, AI_FILTER issuer link]
+        CT --> CO[CURATED.PDF_x_CORPUS]
+    end
+    subgraph TR[Transcripts]
+        M1[Marketplace transcripts] --> TRAW[RAW.COMPANY_EVENT_TRANSCRIPTS_RAW]
+        TRAW --> TS[TRANSCRIPTS_SPEAKER_STREAM and TRANSCRIPTS_CORPUS_STREAM]
+        TS --> TROOT[TRANSCRIPTS_PIPELINE_ROOT]
+        TROOT --> TSP[TRANSCRIPTS_SPEAKER_MAPPING: AI_COMPLETE]
+        TSP --> MAP[RAW.COMP_EVENT_SPEAKER_MAPPING]
+        TSP --> TCB[TRANSCRIPTS_CORPUS_BUILD]
+        TCB --> TCO[CURATED.COMPANY_EVENT_TRANSCRIPTS_CORPUS]
+    end
+    subgraph SEC[SEC filings]
+        M2[Marketplace filing text] --> SRAW[RAW.SEC_FILING_TEXT_RAW]
+        SRAW --> SSTR[SEC_FILINGS_RAW_STREAM]
+        SSTR --> SROOT[SEC_FILINGS_PIPELINE_ROOT]
+        SROOT --> SCH[SEC_FILINGS_CHUNK]
+        SCH --> SCO[MARKET_DATA.FACT_SEC_FILING_TEXT]
+    end
 ```
+
+| パイプライン | スケジュール | 備考 |
+|---|---|---|
+| PDF パースタスク | 5分ごと（新規ステージファイル検知時） | LAYOUT モードで `AI_PARSE_DOCUMENT` を実行 |
+| PDF チャンクタスク | パースタスク完了後 | 2000文字チャンク（200文字オーバーラップ）。`AI_FILTER` で発行体へ紐付け、規制チャンクは `RAW.REGULATION_LOOKUP` を結合 |
+| トランスクリプトグラフ | 5分ごと（ストリームにデータあり時） | `AI_COMPLETE` で話者識別後、セグメント化・チャンキング |
+| SEC提出書類グラフ | 5分ごと（ストリームにデータあり時） | `SPLIT_TEXT_RECURSIVE_CHARACTER` でチャンキング |
+
+---
+
+## 5. AIレイヤー
+
+### 5.1 セマンティックビュー
+
+すべてのセマンティックビューは `SAM_DEMO.AI` に配置され、`python/ai/semantic_view_definitions/` で定義されています。複数のビューで企業名のあいまい一致用に `SAM_ISSUER_NAME_SEARCH` をバインドしています。
+
+| セマンティックビュー | ベーステーブル |
+|---|---|
+| `SAM_PORTFOLIO_VIEW` | `DIM_PORTFOLIO`, `DIM_SECURITY`, `DIM_ISSUER`, `DIM_BENCHMARK`, `V_HOLDINGS_WITH_ESG`, `FACT_BENCHMARK_HOLDINGS`, `FACT_BENCHMARK_PERFORMANCE`, `V_PORTFOLIO_BENCHMARK_COMPARISON`, `FACT_FACTOR_EXPOSURES`, `FACT_COMPLIANCE_ALERTS`, `DIM_SUPPLY_CHAIN_RELATIONSHIPS`, `FACT_ESG_CONTROVERSY` |
+| `SAM_ATTRIBUTION_VIEW` | `FACT_BRINSON_BY_SECTOR`, `FACT_BRINSON_ATTRIBUTION`, `FACT_BRINSON_ATTRIBUTION_DETAIL`, `FACT_BRINSON_LINKED`, `FACT_FACTOR_ATTRIBUTION`, `FACT_CURRENCY_ATTRIBUTION`, `FACT_HIDDEN_FACTOR_EXPOSURES`, `V_FACTOR_ROLLING_ANALYTICS`, `V_ATTRIBUTION_ANOMALIES`, `V_CROSS_PORTFOLIO_ANALYTICS`, `DIM_PORTFOLIO`, `DIM_SECURITY` |
+| `SAM_IMPLEMENTATION_VIEW` | `FACT_POSITION_DAILY_ABOR`, `DIM_PORTFOLIO`, `DIM_SECURITY`, `DIM_CLIENT_MANDATES`, `FACT_PORTFOLIO_LIQUIDITY`, `FACT_RISK_LIMITS`, `FACT_TAX_IMPLICATIONS`, `FACT_TRADE_SETTLEMENT`, `FACT_TRADING_CALENDAR`, `FACT_TRANSACTION_COSTS` |
+| `SAM_MARKET_VIEW` | `V_MACRO_REGIME`, `DIM_STRESS_SCENARIOS`, `FACT_SCENARIO_SHOCKS`, `FACT_HISTORICAL_STRESS_PERIODS`, `DIM_ISSUER`, `DIM_SECURITY`, `MARKET_DATA.FACT_TREASURY_YIELDS`, `FACT_STOCK_PRICES`, `FACT_ECONOMIC_INDICATORS`, `FACT_FX_RATES`, `FACT_POLICY_RATES`, `FACT_COUNTRY_EMISSIONS` |
+| `SAM_RESEARCH_VIEW` | `DIM_ISSUER`, `FACT_RECOMMENDATION`, `FACT_INSIDER_TRANSACTIONS`, `FACT_INSTITUTIONAL_HOLDINGS`, `FACT_RESEARCH_THESES`, `MARKET_DATA.DIM_ANALYST`, `DIM_BROKER`, `FACT_ESTIMATE_DATA`, `FACT_ESTIMATE_CONSENSUS`, `FACT_SEC_FINANCIALS`, `FACT_SEC_SEGMENTS`, `FACT_EXECUTIVE_COMPENSATION` |
+| `SAM_EXECUTIVE_VIEW` | `DIM_CLIENT`, `FACT_CLIENT_FLOWS`, `FACT_FUND_FLOWS`, `DIM_PORTFOLIO`, `FACT_STRATEGY_PERFORMANCE`, `DIM_PORTFOLIO_MANAGER`, `FACT_PORTFOLIO_PM_ASSIGNMENT` |
+| `SAM_MIDDLE_OFFICE_VIEW` | `FACT_CASH_MOVEMENTS`, `FACT_CASH_POSITIONS`, `FACT_CORPORATE_ACTIONS`, `DIM_COUNTERPARTY`, `DIM_CUSTODIAN`, `FACT_NAV_CALCULATION`, `FACT_RECONCILIATION`, `FACT_TRADE_SETTLEMENT`, `DIM_PORTFOLIO`, `DIM_SECURITY` |
+| `SAM_PORTFOLIO_MODELLING_VIEW` | `FACT_BACKTEST_RESULTS`, `FACT_EXPECTED_RETURNS`, `DIM_MODEL_PORTFOLIO`, `FACT_MODEL_PORTFOLIO_WEIGHTS`, `FACT_RISK_FACTORS`, `FACT_SIMULATION_RESULTS`, `V_SECURITY_RETURNS`, `FACT_COVARIANCE_MATRIX`, `DIM_ISSUER`, `DIM_SECURITY` |
+| `SAM_TOOL_RESULTS_VIEW` | `AI.TOOL_RUN_PORTFOLIOS`, `TOOL_BACKTEST_RUNS`, `TOOL_BACKTEST_TIMESERIES`, `TOOL_SIMULATION_RUNS`, `TOOL_SIMULATION_PATHS`, `TOOL_SIMULATION_TERMINAL_VALUES` |
+| `SAM_PROACTIVE_INSIGHTS_VIEW` | `FACT_PROACTIVE_INSIGHTS`, `FACT_PROACTIVE_ALERTS` |
+| `SAM_SIGNALS_VIEW` | `FACT_SIGNALS` |
+| `SAM_FACTOR_MODEL_VIEW` | `ML.FACT_FACTOR_RETURNS`, `FACT_FACTOR_SCORES`, `FACT_ML_FACTOR_PREDICTIONS`, `FACT_OPTIMAL_PORTFOLIO` |
+| `SAM_REGIME_VIEW` | `ML.FACT_REGIME_PREDICTIONS`, `MARKET_DATA.FACT_BENCHMARK_RETURNS`, `FACT_VIX_DAILY`, `FACT_SOVEREIGN_FISCAL_OUTLOOK` |
+| `SAM_CREDIT_PORTFOLIO_VIEW` | `DIM_CREDIT_BORROWER`, `DIM_CREDIT_FACILITY`, `FACT_CREDIT_COVENANT_TRACKING`, `FACT_CREDIT_BORROWER_FINANCIALS`, `FACT_CREDIT_DEAL_PIPELINE`, `MARKET_DATA.FACT_CREDIT_SECTOR_BENCHMARKS`, `FACT_SOVEREIGN_FISCAL_OUTLOOK` |
+| `SAM_CREDIT_RISK_VIEW` | `DIM_CREDIT_BORROWER`, `ML.FACT_CREDIT_RISK_SCORES`, `FACT_CREDIT_SHAP_EXPLANATIONS` |
+| `SAM_PE_DEAL_PIPELINE_VIEW` | `DIM_DEAL_PIPELINE` |
+| `SAM_PE_VALUE_CREATION_VIEW` | `DIM_PORTFOLIO_COMPANY`, `FACT_VALUE_CREATION_PLAN`, `FACT_PORTFOLIO_COMPANY_KPI`, `FACT_BOARD_PACK_METRICS` |
+
+スキーマ接頭辞がないテーブルは `CURATED` に属します。接頭辞は同一セル内の後続テーブル名にも適用されます。
+
+### 5.2 Cortex Search サービス
+
+`python/ai/cortex_search.py` により `SAM_DEMO_CORTEX_WH` 上で `snowflake-arctic-embed-m-v1.5`・ターゲットラグ5分（特記なき場合）として作成されます。
+
+| サービス | ソース | 検索対象カラム |
+|---|---|---|
+| `SAM_INTERNAL_DOCS` | `CURATED.PDF_INTERNAL_CORPUS` | `DOCUMENT_TEXT` |
+| `SAM_EXTERNAL_DOCS` | `CURATED.PDF_EXTERNAL_CORPUS` | `DOCUMENT_TEXT` |
+| `SAM_REGULATORY_DOCS` | `CURATED.PDF_REGULATORY_CORPUS` | `DOCUMENT_TEXT` |
+| `SAM_COMPANY_EVENTS` | `CURATED.COMPANY_EVENT_TRANSCRIPTS_CORPUS` | `DOCUMENT_TEXT` |
+| `SAM_REAL_SEC_FILINGS` | `MARKET_DATA.FACT_SEC_FILING_TEXT`（`CURATED.DIM_ISSUER` 結合） | `FILING_TEXT` |
+| `SAM_PE_BOARD_PACKS` | `CURATED.PE_BOARD_PACKS_CORPUS` | `DOCUMENT_TEXT` |
+| `SAM_PE_DUE_DILIGENCE` | `CURATED.PE_DUE_DILIGENCE_CORPUS` | `DOCUMENT_TEXT` |
+| `SAM_PE_EXPERT_NETWORK` | `CURATED.PE_EXPERT_NETWORK_CORPUS` | `DOCUMENT_TEXT` |
+| `SAM_CREDIT_AGREEMENTS` | `CURATED.CREDIT_AGREEMENTS_CORPUS` | `DOCUMENT_TEXT` |
+| `SAM_COMPLIANCE_CERTS` | `CURATED.COMPLIANCE_CERTS_CORPUS` | `DOCUMENT_TEXT` |
+| `SAM_IC_MEMOS` | `CURATED.IC_MEMOS_CORPUS` | `DOCUMENT_TEXT` |
+| `SAM_ISSUER_NAME_SEARCH` | `CURATED.DIM_ISSUER` の一意な `LEGALNAME` | `LEGALNAME`（ターゲットラグ1日） |
+
+### 5.3 カスタムツール
+
+| ツール | 読み取り元 | 書き込み先 |
+|---|---|---|
+| `EXPLAIN_DATA_ORIGIN` | セマンティックビューおよびビュー定義 | — |
+| `GENERATE_PDF_REPORT` | — | `@AI.PDF_REPORTS` |
+| `RUN_MONTE_CARLO_TOOL`（`SIMULATE_PATH_BATCH` を使用） | `V_SECURITY_RETURNS`, `DIM_SECURITY` | `TOOL_RUN_PORTFOLIOS`, `TOOL_SIMULATION_RUNS`, `TOOL_SIMULATION_PATHS`, `TOOL_SIMULATION_TERMINAL_VALUES` |
+| `RUN_BACKTEST_TOOL` | `V_SECURITY_RETURNS`, `DIM_SECURITY` | `TOOL_RUN_PORTFOLIOS`, `TOOL_BACKTEST_RUNS`, `TOOL_BACKTEST_TIMESERIES` |
+| `RUN_ATTRIBUTION_TOOL` | `DIM_PORTFOLIO`, `DIM_BENCHMARK`, `FACT_POSITION_DAILY_ABOR`, `FACT_BENCHMARK_HOLDINGS`, `DIM_SECURITY`, `DIM_ISSUER`, `FACT_STOCK_PRICES` | — |
+| `RUN_STRESS_BACKTEST_TOOL` | `FACT_HISTORICAL_STRESS_PERIODS`, `FACT_FACTOR_ATTRIBUTION`, `FACT_SCENARIO_SHOCKS` | — |
+| `RUN_SCENARIO_SENSITIVITY_TOOL` | `DIM_STRESS_SCENARIOS`, `FACT_SCENARIO_SHOCKS`, ファクターアトリビューション | — |
+| `RUN_COUNTERFACTUAL_ANALYSIS` | `DIM_PORTFOLIO`, `FACT_BRINSON_ATTRIBUTION_DETAIL` | — |
+| `SP_UPSERT_RESEARCH_THESIS` | `FACT_RESEARCH_THESES` | `FACT_RESEARCH_THESES` |
+| `MA_SIMULATION_TOOL`（`MA_SIMULATION_ENGINE` を使用） | `FACT_POSITION_DAILY_ABOR` | — |
+| `PREDICT_BORROWER_PD` | `DIM_CREDIT_BORROWER`, `ML."CREDIT_RISK_FEATURES$BUILD"`, モデル `ML.CREDIT_RISK_XGBOOST`（`PRODUCTION`） | — |
+
+### 5.4 エージェント
+
+すべてのエージェントは組み込みツール `server_skill`、`code_execution`、`data_to_chart` も備えています。スキルは `@AI.SKILL_STAGE` からロードされます。
+
+| エージェント | セマンティックビュー | 検索サービス | カスタムツール |
+|---|---|---|---|
+| `AM_portfolio_management_copilot` | PORTFOLIO, IMPLEMENTATION, ATTRIBUTION, MARKET, PROACTIVE_INSIGHTS, SIGNALS, RESEARCH, FACTOR_MODEL, REGIME, PORTFOLIO_MODELLING, TOOL_RESULTS | COMPANY_EVENTS, REAL_SEC_FILINGS, EXTERNAL_DOCS, INTERNAL_DOCS | `GENERATE_PDF_REPORT`, `EXPLAIN_DATA_ORIGIN`, `RUN_COUNTERFACTUAL_ANALYSIS`, `RUN_STRESS_BACKTEST_TOOL`, `RUN_SCENARIO_SENSITIVITY_TOOL`, `RUN_BACKTEST_TOOL`, `RUN_MONTE_CARLO_TOOL`, `RUN_ATTRIBUTION_TOOL` |
+| `AM_research_copilot` | RESEARCH | EXTERNAL_DOCS, COMPANY_EVENTS, REAL_SEC_FILINGS | `GENERATE_PDF_REPORT`, `SP_UPSERT_RESEARCH_THESIS` |
+| `AM_risk_compliance_copilot` | PORTFOLIO, RESEARCH, MARKET | REAL_SEC_FILINGS, REGULATORY_DOCS, EXTERNAL_DOCS, INTERNAL_DOCS, COMPANY_EVENTS | `GENERATE_PDF_REPORT` |
+| `AM_client_advisory_copilot` | PORTFOLIO, EXECUTIVE, RESEARCH, ATTRIBUTION | INTERNAL_DOCS, REGULATORY_DOCS | `GENERATE_PDF_REPORT` |
+| `AM_operations_copilot` | MIDDLE_OFFICE | INTERNAL_DOCS | `GENERATE_PDF_REPORT` |
+| `AM_executive_leadership_copilot` | EXECUTIVE, PORTFOLIO, RESEARCH, ATTRIBUTION, IMPLEMENTATION | INTERNAL_DOCS, EXTERNAL_DOCS | `MA_SIMULATION_TOOL`, `GENERATE_PDF_REPORT`, `EXPLAIN_DATA_ORIGIN` |
+| `AM_private_equity_copilot` | PE_DEAL_PIPELINE, PE_VALUE_CREATION, RESEARCH | REAL_SEC_FILINGS, PE_DUE_DILIGENCE, PE_BOARD_PACKS, PE_EXPERT_NETWORK | — |
+| `AM_private_credit_copilot` | CREDIT_PORTFOLIO, CREDIT_RISK, MARKET, RESEARCH | CREDIT_AGREEMENTS, COMPLIANCE_CERTS, IC_MEMOS, REAL_SEC_FILINGS | `PREDICT_BORROWER_PD` |
+
+ビュー名は `SAM_` 接頭辞と `_VIEW` 接尾辞を、サービス名は `SAM_` 接頭辞を省略して表記しています。
+
+### 5.5 プロアクティブインサイトとシグナル
+
+```mermaid
+flowchart LR
+    POS[CURATED.FACT_POSITION_DAILY_ABOR] --> PCS[AI.POSITION_CHANGE_STREAM]
+    PCS --> PCI[POSITION_CHANGE_INSIGHT task]
+    DAB[DAILY_ATTRIBUTION_BRIEFING task] --> AAC[ANOMALY_ALERT_CHECK task]
+    AAC --> AAP[ANOMALY_ALERT_PROMOTE task]
+    MBT[MORNING_BRIEFING_TASK: agent per portfolio] --> INS
+    PCI --> INS[CURATED.FACT_PROACTIVE_INSIGHTS]
+    DAB --> INS
+    AAC --> INS
+    AAP --> ALR[CURATED.FACT_PROACTIVE_ALERTS]
+    INS --> SV1[SAM_PROACTIVE_INSIGHTS_VIEW]
+    ALR --> SV1
+    CORP[Corpora and facts] --> SIG[CURATED.FACT_SIGNALS]
+    SIG --> SV2[SAM_SIGNALS_VIEW]
+    TCO[COMPANY_EVENT_TRANSCRIPTS_CORPUS] --> EI[CURATED.FACT_EARNINGS_INSIGHTS]
+```
+
+プロアクティブタスクは一時停止状態で作成され、ビルドのステップ7・8が `FACT_SIGNALS`、`FACT_PROACTIVE_INSIGHTS`、`FACT_EARNINGS_INSIGHTS` に初期データを直接投入します。
+
+---
+
+## 6. ML リネージ
+
+```mermaid
+flowchart LR
+    VIX[MARKET_DATA.FACT_VIX_DAILY] --> VRF[ML.V_REGIME_FEATURES]
+    BR[MARKET_DATA.FACT_BENCHMARK_RETURNS] --> VRF
+    SR[MARKET_DATA.FACT_SECTOR_RETURNS] --> VRF
+    VRF --> FVR[Feature view REGIME_FEATURES/BUILD]
+    FVR --> DSR[Dataset REGIME_TRAINING_DS]
+    DSR --> MRG[Model MARKET_REGIME_GMM PRODUCTION]
+    FVR --> SCR[score_regime]
+    MRG --> SCR
+    SCR --> FRP[ML.FACT_REGIME_PREDICTIONS]
+    FIN[CURATED.FACT_CREDIT_BORROWER_FINANCIALS] --> VCF[ML.V_CREDIT_RISK_FEATURES]
+    COV[CURATED.FACT_CREDIT_COVENANT_TRACKING] --> VCF
+    BOR[CURATED.DIM_CREDIT_BORROWER] --> VCF
+    FRP --> VCF
+    COV --> VCL[ML.V_CREDIT_RISK_LABELS]
+    VCF --> FVC[Feature view CREDIT_RISK_FEATURES/BUILD]
+    FVC --> DSC[Dataset CREDIT_RISK_TRAINING_DS]
+    VCL --> DSC
+    DSC --> MCX[Model CREDIT_RISK_XGBOOST PRODUCTION]
+    FVC --> SCC[score_credit_risk]
+    MCX --> SCC
+    SCC --> FCS[ML.FACT_CREDIT_RISK_SCORES]
+    SCC --> FSH[ML.FACT_CREDIT_SHAP_EXPLANATIONS]
+    FVC --> PBP[AI.PREDICT_BORROWER_PD]
+    MCX --> PBP
+```
+
+- レジーム予測結果がクレジット特徴量（各四半期末時点のレジーム）に供給されるため、レジームモデルは常にクレジットモデルより先にスコアリングされます。
+- 学習データセットは Feature View から `generate_dataset` とポイントインタイムチェックで生成され、Model Registry が各モデルバージョンからデータセットおよび Feature View へのリネージを記録します。
+- `_promote` が `PRODUCTION` エイリアスを新バージョンへ移動してデフォルトに設定します。スコアリングと `PREDICT_BORROWER_PD` は常に `PRODUCTION` を使用します。
+- `PREDICT_BORROWER_PD` は借り手名と任意のオーバーライド（絶対値、`+`/`-`、または `%` 変化）を受け取り、レバレッジおよびカバレッジの変化をコベナンツヘッドルームへ伝播させ、ベースラインとストレス時のデフォルト確率を `EXPLAIN` ドライバー付きで返します。
+- ファクターテーブル `FACT_FACTOR_SCORES` および `FACT_ML_FACTOR_PREDICTIONS` は `factor_discovery` ノートブックで投入されます。行が投入されると、`python/ai/tools/factor_engine.py` がそれらから `FACT_FACTOR_RETURNS` と `FACT_OPTIMAL_PORTFOLIO` を生成します。
+
+---
+
+## 7. 週次リフレッシュ
+
+`AI.WEEKLY_REFRESH_TASK` は毎週月曜 06:00 UTC に起動し、`SAM_WEEKLY_BUNDLE` を `python/weekly_refresh_main.py --mode weekly` で実行して `python/data/weekly_refresh.py` の `run()` を呼び出します。対象ウィンドウは `FSI_DEMO_CONFIG.APP.REFRESH_STATE` のウォーターマーク翌日からマーケットプレイス最新価格日までです。
+
+| ステップ | 関数 | 書き込み先 |
+|---|---|---|
+| 0 ウィンドウ決定 | `cadence.get_watermark`, `incremental.get_source_max_price_date` | — |
+| 1 価格 | `incremental.append_stock_prices` | `FACT_STOCK_PRICES` |
+| 2 構造化データ | `incremental.refresh_structured` | `FACT_TRANSACTION`, `FACT_POSITION_DAILY_ABOR`, `FACT_FACTOR_EXPOSURES`, `FACT_VIX_DAILY`, `FACT_BENCHMARK_RETURNS`, `FACT_SECTOR_RETURNS`, Brinson系テーブル, `FACT_STRATEGY_PERFORMANCE`, `FACT_COVARIANCE_MATRIX`, ミドルオフィスファクト |
+| 3 プライベートマーケット | `private_markets.refresh_private_markets`（四半期ケイデンス） | PE KPI・ボードパック, `FACT_CREDIT_BORROWER_FINANCIALS`, `FACT_CREDIT_COVENANT_TRACKING` |
+| 3b ML | `ml_models.score_ml_models`（`PRODUCTION` で再スコアリング、再学習なし） | `FACT_REGIME_PREDICTIONS`, `FACT_CREDIT_RISK_SCORES`, `FACT_CREDIT_SHAP_EXPLANATIONS` |
+| 4 マーケットプレイスコーパス | `transcripts.load_raw_table`, `load_sec_filings_raw`, トランスクリプト・SECタスクグラフ | `COMPANY_EVENT_TRANSCRIPTS_CORPUS`, `FACT_SEC_FILING_TEXT` |
+| 5 推奨 | `recommendations.ensure_vintage`, `market_data.build_estimate_data` | `FACT_RECOMMENDATION`, コンセンサス予想 |
+| 5b カバレッジ補完 | `backfill_coverage_gaps` | `DIM_COVERAGE_UNIVERSE` に新規追加された銘柄のドキュメントおよび推奨 |
+| 6 期限ドキュメント判定 | `_evaluate_due_documents` | — |
+| 7 ドキュメント生成 | `_generate_documents`, `_log_generated_vintages` | PDF, `RAW.DOCUMENT_VINTAGE_LOG` |
+| 8 ドキュメントパイプライン | `_run_document_pipelines` | `PDF_*_RAW`, `PDF_*_CORPUS` |
+| 8b ESG論争 | `structured.build_fact_esg_controversy` | `FACT_ESG_CONTROVERSY` |
+| 9 ブリーフィング | `seed_morning_briefings`（有効期限7日） | `FACT_PROACTIVE_INSIGHTS` |
+| 10 期限切れ削除 | `prune_expired_insights` | 期限切れインサイトおよびアラートの削除 |
+| 11 ウォーターマーク更新 | `cadence.set_watermark` | `REFRESH_STATE`: `SUCCESS`, `PARTIAL`, または `FAILED` |
+
+検索サービスはターゲットラグによりコーパス変更を自動反映し、セマンティックビューは更新済みテーブルを直接参照するため、週次リフレッシュで AI オブジェクトを再構築する必要はありません。
+
+---
+
+## 関連ドキュメント
+
+- [`docs/data_model.md`](data_model.md) - オブジェクト、カラム、ビルダー一覧

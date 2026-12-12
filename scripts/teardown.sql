@@ -1,92 +1,55 @@
--- Copyright 2026 Snowflake Inc.
--- SPDX-License-Identifier: Apache-2.0
-
 -- ============================================================================
--- SAM Demo - クリーンアップスクリプト
+-- Agentic AI for Asset Management - クリーンアップスクリプト（Teardown）
 -- ============================================================================
--- このスクリプトはSnowflakeアカウントからすべてのSAMデモコンポーネントを削除します。
--- 警告: すべてのデータとAIコンポーネントが完全に削除されます！
+-- scripts/setup.sql およびビルドで作成されたすべてのオブジェクトを削除します。
+-- ACCOUNTADMIN ロールでスクリプト全体を実行してください。すべてのステートメントに
+-- IF EXISTS が付いているため、再実行や途中状態のクリーンアップにも安全です。
+--
+-- 意図的に残されるもの:
+--   - Step 1 で作成した Git Workspace。Projects > Workspaces から手動削除してください。
+--
+-- FSI_DEMO_BUILD_ROLE と FSI_DEMO_CONFIG データベースは他の FSI デモと共有されます。
+-- 同じアカウントで別の FSI デモを使用している場合は、実行前にこれらを削除する行を
+-- 取り除いてください。
 -- ============================================================================
 
 USE ROLE ACCOUNTADMIN;
 
--- ============================================================================
--- Step 1: Cortex Agentの削除
--- ============================================================================
--- 注意: エージェントをドロップするとSnowflake Intelligenceから自動的に登録解除されます
+-- ----------------------------------------------------------------------------
+-- 1. オブジェクト削除中に起動しないよう週次リフレッシュタスクを停止
+-- ----------------------------------------------------------------------------
+ALTER TASK IF EXISTS SAM_DEMO.AI.WEEKLY_REFRESH_TASK SUSPEND;
 
-DROP AGENT IF EXISTS SAM_DEMO.AI.AM_PORTFOLIO_COPILOT;
-DROP AGENT IF EXISTS SAM_DEMO.AI.AM_RESEARCH_COPILOT;
-DROP AGENT IF EXISTS SAM_DEMO.AI.AM_THEMATIC_MACRO_ADVISOR;
-DROP AGENT IF EXISTS SAM_DEMO.AI.AM_ESG_GUARDIAN;
-DROP AGENT IF EXISTS SAM_DEMO.AI.AM_COMPLIANCE_ADVISOR;
-DROP AGENT IF EXISTS SAM_DEMO.AI.AM_SALES_ADVISOR;
-DROP AGENT IF EXISTS SAM_DEMO.AI.AM_QUANT_ANALYST;
-DROP AGENT IF EXISTS SAM_DEMO.AI.AM_MIDDLE_OFFICE_COPILOT;
-DROP AGENT IF EXISTS SAM_DEMO.AI.AM_EXECUTIVE_COPILOT;
+-- ----------------------------------------------------------------------------
+-- 2. データベースの削除
+-- ----------------------------------------------------------------------------
+-- SAM_DEMO にはすべてのデータ、セマンティックビュー、検索サービス、エージェント、
+-- ツール、MLモデル、ステージ、タスク、および両方の Code Bundle が含まれます。
+DROP DATABASE IF EXISTS SAM_DEMO;
+DROP DATABASE IF EXISTS FSI_DEMO_CONFIG;
 
--- ============================================================================
--- Step 2: Cortex Searchサービスの削除（16サービス）
--- ============================================================================
+-- setup.sql で Snowflake Public Data (Free) リスティングからマウントされたDB。
+-- 他に誰も使用していないことが確実な場合のみコメント解除して削除してください。
+-- DROP DATABASE IF EXISTS SNOWFLAKE_PUBLIC_DATA_FREE;
 
-DROP CORTEX SEARCH SERVICE IF EXISTS SAM_DEMO.AI.SAM_BROKER_RESEARCH;
-DROP CORTEX SEARCH SERVICE IF EXISTS SAM_DEMO.AI.SAM_COMPANY_EVENTS;
-DROP CORTEX SEARCH SERVICE IF EXISTS SAM_DEMO.AI.SAM_PRESS_RELEASES;
-DROP CORTEX SEARCH SERVICE IF EXISTS SAM_DEMO.AI.SAM_NGO_REPORTS;
-DROP CORTEX SEARCH SERVICE IF EXISTS SAM_DEMO.AI.SAM_ENGAGEMENT_NOTES;
-DROP CORTEX SEARCH SERVICE IF EXISTS SAM_DEMO.AI.SAM_POLICY_DOCS;
-DROP CORTEX SEARCH SERVICE IF EXISTS SAM_DEMO.AI.SAM_SALES_TEMPLATES;
-DROP CORTEX SEARCH SERVICE IF EXISTS SAM_DEMO.AI.SAM_PHILOSOPHY_DOCS;
-DROP CORTEX SEARCH SERVICE IF EXISTS SAM_DEMO.AI.SAM_REPORT_TEMPLATES;
-DROP CORTEX SEARCH SERVICE IF EXISTS SAM_DEMO.AI.SAM_MACRO_EVENTS;
-DROP CORTEX SEARCH SERVICE IF EXISTS SAM_DEMO.AI.SAM_CUSTODIAN_REPORTS;
-DROP CORTEX SEARCH SERVICE IF EXISTS SAM_DEMO.AI.SAM_RECONCILIATION_NOTES;
-DROP CORTEX SEARCH SERVICE IF EXISTS SAM_DEMO.AI.SAM_SSI_DOCUMENTS;
-DROP CORTEX SEARCH SERVICE IF EXISTS SAM_DEMO.AI.SAM_OPS_PROCEDURES;
-DROP CORTEX SEARCH SERVICE IF EXISTS SAM_DEMO.AI.SAM_STRATEGY_DOCUMENTS;
-DROP CORTEX SEARCH SERVICE IF EXISTS SAM_DEMO.AI.SAM_REAL_SEC_FILINGS;
+-- ----------------------------------------------------------------------------
+-- 3. コンピュートプールの削除
+-- ----------------------------------------------------------------------------
+-- STOP ALL によりプールを使用中のノートブックサービスやバンドル実行を停止します
+-- （停止しないと DROP COMPUTE POOL が拒否されます）。
+ALTER COMPUTE POOL IF EXISTS SAM_DEMO_BUNDLE_POOL STOP ALL;
+DROP COMPUTE POOL IF EXISTS SAM_DEMO_BUNDLE_POOL;
+ALTER COMPUTE POOL IF EXISTS SAM_DEMO_ML_POOL STOP ALL;
+DROP COMPUTE POOL IF EXISTS SAM_DEMO_ML_POOL;
 
--- ============================================================================
--- Step 3: セマンティックビューの削除（10ビュー）
--- ============================================================================
-
-DROP SEMANTIC VIEW IF EXISTS SAM_DEMO.AI.SAM_ANALYST_VIEW;
-DROP SEMANTIC VIEW IF EXISTS SAM_DEMO.AI.SAM_IMPLEMENTATION_VIEW;
-DROP SEMANTIC VIEW IF EXISTS SAM_DEMO.AI.SAM_SUPPLY_CHAIN_VIEW;
-DROP SEMANTIC VIEW IF EXISTS SAM_DEMO.AI.SAM_MIDDLE_OFFICE_VIEW;
-DROP SEMANTIC VIEW IF EXISTS SAM_DEMO.AI.SAM_COMPLIANCE_VIEW;
-DROP SEMANTIC VIEW IF EXISTS SAM_DEMO.AI.SAM_EXECUTIVE_VIEW;
-DROP SEMANTIC VIEW IF EXISTS SAM_DEMO.AI.SAM_FUNDAMENTALS_VIEW;
-DROP SEMANTIC VIEW IF EXISTS SAM_DEMO.AI.SAM_STOCK_PRICES_VIEW;
-DROP SEMANTIC VIEW IF EXISTS SAM_DEMO.AI.SAM_SEC_FINANCIALS_VIEW;
-DROP SEMANTIC VIEW IF EXISTS SAM_DEMO.AI.SAM_SEC_SEGMENTS_VIEW;
-
--- ============================================================================
--- Step 4: データベースの削除（すべてのテーブル、ビュー、プロシージャ、ステージを含む）
--- ============================================================================
-
-DROP DATABASE IF EXISTS SAM_DEMO CASCADE;
-
--- ============================================================================
--- Step 5: ウェアハウスの削除
--- ============================================================================
-
+-- ----------------------------------------------------------------------------
+-- 4. ウェアハウスの削除
+-- ----------------------------------------------------------------------------
 DROP WAREHOUSE IF EXISTS SAM_DEMO_EXECUTION_WH;
 DROP WAREHOUSE IF EXISTS SAM_DEMO_CORTEX_WH;
 
--- 旧バージョンとの互換性（存在する場合のみ削除）
-DROP WAREHOUSE IF EXISTS SAM_DEMO_WH;
-
--- ============================================================================
--- Step 6: ロールの削除
--- ============================================================================
-
-REVOKE ROLE SAM_DEMO_ROLE FROM ROLE ACCOUNTADMIN;
-REVOKE ROLE SAM_DEMO_ROLE FROM ROLE SYSADMIN;
-DROP ROLE IF EXISTS SAM_DEMO_ROLE;
-
--- ============================================================================
--- 完了
--- ============================================================================
-
-SELECT 'クリーンアップ完了 - すべてのSAMデモコンポーネントが削除されました' AS status;
+-- ----------------------------------------------------------------------------
+-- 5. ロールの削除
+-- ----------------------------------------------------------------------------
+DROP ROLE IF EXISTS SAM_DEMO_USER_ROLE;
+DROP ROLE IF EXISTS FSI_DEMO_BUILD_ROLE;
